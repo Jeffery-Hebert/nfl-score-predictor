@@ -69,8 +69,8 @@ def add_pregame_rolling_drive_features(
     return group
 
 
-def upcoming_team_games(played: pd.DataFrame) -> pd.DataFrame:
-    """Team-game rows for scheduled games that have not been played yet.
+def unplayed_team_games(played: pd.DataFrame, sched: pd.DataFrame) -> pd.DataFrame:
+    """Team-game rows for every scheduled game that has no drive stats yet.
 
     drive_stats.parquet comes from play-by-play, so it only has games that
     already happened -- and without a row for next week's game there is nowhere
@@ -78,19 +78,22 @@ def upcoming_team_games(played: pd.DataFrame) -> pd.DataFrame:
     game at all. build_team_game_stats avoids this by starting from the
     schedule; this does the same for the drive features.
 
-    Only games AFTER the last played game are added, so appending them cannot
-    touch any row before it. (Since 2026-10-04 the EWM decays by calendar time
-    across NaN rows, so a NaN row in the middle would no longer shift later
-    values either; appending only at the end is kept as the simpler guarantee.)
-    Stats are NaN, so these rows receive a pregame value and contribute nothing.
+    Every such game gets a row. Until 2026-11-30 only games dated AFTER the
+    last played one did, and a date is a whole day: once a game day's early
+    games had their plays, its later ones were dated ON the last played day,
+    not after it, and got no row. Any run in that window failed
+    tests/test_drive_model_table.py and forecast nothing (2026-11-15 SNF,
+    Thanksgiving's last two games, 2026-11-29 SNF).
+
+    A row anywhere is safe: its stats are NaN, so it receives a pregame value
+    and contributes nothing, and the EWM decays by calendar time across NaN rows
+    (ignore_na=False), so no other row's value moves.
+    tests/test_drive_rolling_leakage.py checks both halves.
     """
-    sched = pd.read_parquet("data/raw/schedules.parquet")
-    sched["gameday"] = pd.to_datetime(sched["gameday"])
-    last_played = played["gameday"].max()
-    future = sched[(sched["gameday"] > last_played) & sched["home_score"].isna()]
+    todo = sched[~sched["game_id"].isin(played["game_id"])]
     rows = pd.concat(
         [
-            future[["game_id", "season", "week", "gameday", side]].rename(
+            todo[["game_id", "season", "week", "gameday", side]].rename(
                 columns={side: "team"}
             )
             for side in ("home_team", "away_team")
@@ -110,13 +113,13 @@ def main():
     # add_pregame_rolling_drive_features -- drive_stats.parquet carries neither,
     # so they must come from schedules. Omitting them made this stage crash on
     # every run from commit 2dc3f67 until it was caught by build_all.py.
-    schedules = pd.read_parquet("data/raw/schedules.parquet")[
-        ["game_id", "season", "week", "gameday"]
-    ]
+    schedules = pd.read_parquet("data/raw/schedules.parquet")
     schedules["gameday"] = pd.to_datetime(schedules["gameday"])
 
-    df = drive_stats.merge(schedules, on="game_id", how="inner")
-    df = pd.concat([df, upcoming_team_games(df)], ignore_index=True)
+    df = drive_stats.merge(
+        schedules[["game_id", "season", "week", "gameday"]], on="game_id", how="inner"
+    )
+    df = pd.concat([df, unplayed_team_games(df, schedules)], ignore_index=True)
 
     pieces = []
     for team, group in df.groupby("team"):
